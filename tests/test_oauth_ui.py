@@ -15,13 +15,15 @@ import setup_wizard as setup
 
 APP = QApplication.instance() or QApplication([])
 OAUTH_TOKEN = 'fixture-browser-credential'
+OAUTH_SESSION = setup.tempo_oauth.OAuthSession(
+    OAUTH_TOKEN, 'fixture-browser-refresh', 'fixture-public-client', 2000000000, 'fixture-session')
 
 
 class OAuthAccountTests(unittest.TestCase):
     def setUp(self):
         self.pending = []
         self.attempt = Mock(authorization_url='https://huggingface.co/oauth/authorize?fixture=1')
-        self.attempt.wait.return_value = OAUTH_TOKEN
+        self.attempt.wait.return_value = OAUTH_SESSION
         self.api = Mock()
         self.api.whoami.return_value = dict(type='user', id='fixture-id', name='fixture-researcher')
         self.api.repo_info.return_value = SimpleNamespace(private=True)
@@ -76,7 +78,7 @@ class OAuthAccountTests(unittest.TestCase):
         for field in self.view.findChildren(QLineEdit):
             self.assertNotIn(OAUTH_TOKEN, field.text())
         self.view.btn_finish.click()
-        self.save_token.assert_called_once_with(OAUTH_TOKEN)
+        self.save_token.assert_called_once_with(OAUTH_TOKEN, session=OAUTH_SESSION)
         self.assertIsNone(self.view._pending_oauth_token)
         self.assertEqual(self.view.result(), setup.QDialog.DialogCode.Accepted)
 

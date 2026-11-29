@@ -4,6 +4,7 @@ No client secret or credentials are written to files. The caller validates
 repository access and saves the returned token through tempo_secure_store.
 """
 import base64
+from dataclasses import dataclass, field
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -40,6 +41,40 @@ class SignInCancelled(SignInError):
     pass
 
 
+class SignInRequired(SignInError):
+    def __init__(self):
+        super().__init__('Your Hugging Face session has ended. Sign in again in Account Setup.')
+
+
+def needs_sign_in(error):
+    return (isinstance(error, SignInRequired)
+            or getattr(getattr(error, 'response', None), 'status_code', None) == 401)
+
+
+def _valid_token(value):
+    return (isinstance(value, str) and 0 < len(value) <= 1024
+            and value.isascii() and value.isprintable()
+            and not any(character.isspace() for character in value))
+
+
+@dataclass(frozen=True)
+class OAuthSession:
+    access_token: str = field(repr=False)
+    refresh_token: str = field(repr=False)
+    client_id: str
+    expires_at: int
+    session_id: str
+
+    def __post_init__(self):
+        if (not all(_valid_token(value) for value in (self.access_token, self.refresh_token,
+                                                     self.client_id, self.session_id))
+                or type(self.expires_at) is not int or self.expires_at <= 0):
+            raise ValueError('Invalid browser sign-in session.')
+
+    def needs_refresh(self):
+        return self.expires_at <= time.time() + 60
+
+
 def client_id():
     value = os.environ.get('TEMPO_HF_OAUTH_CLIENT_ID', PUBLIC_CLIENT_ID).strip()
     if len(value) > 512 or any(character.isspace() for character in value):
@@ -53,11 +88,10 @@ class _NoRedirects(HTTPRedirectHandler):
         return None
 
 
-def _exchange_code(identifier, code, verifier, redirect_uri):
-    request = Request(TOKEN_URL, data=urlencode({
-        'grant_type': 'authorization_code', 'client_id': identifier,
-        'code': code, 'code_verifier': verifier, 'redirect_uri': redirect_uri,
-    }).encode('ascii'), headers={
+def _request_token(parameters, *, refreshing=False):
+    message = ('Could not renew the saved Hugging Face session. Check your connection and try again.'
+               if refreshing else 'Hugging Face could not complete sign-in. Try again, or use an access token.')
+    request = Request(TOKEN_URL, data=urlencode(parameters).encode('ascii'), headers={
         'Content-Type': 'application/x-www-form-urlencoded', 'Accept': 'application/json',
     }, method='POST')
     try:
@@ -67,23 +101,59 @@ def _exchange_code(identifier, code, verifier, redirect_uri):
             raise ValueError('Oversized response')
         result = json.loads(data)
     except HTTPError as error:
-        error.close()
-        raise SignInError('Hugging Face could not complete sign-in. Try again, or use an access token.') from None
+        try:
+            if refreshing and error.code in (400, 401):
+                try:
+                    rejection = json.loads(error.read(65537))
+                except (OSError, ValueError, AttributeError):
+                    rejection = None
+                if isinstance(rejection, dict) and rejection.get('error') == 'invalid_grant':
+                    raise SignInRequired() from None
+        finally:
+            error.close()
+        raise SignInError(message) from None
     except (URLError, OSError, ValueError):
-        raise SignInError('Hugging Face could not complete sign-in. Try again, or use an access token.') from None
+        raise SignInError(message) from None
     if not isinstance(result, dict):
         raise SignInError('Hugging Face returned an invalid sign-in response. Try again.')
     token = result.get('access_token')
-    if (not isinstance(token, str) or not token or len(token) > 1024
-            or any(character.isspace() for character in token)
+    if (not _valid_token(token)
             or str(result.get('token_type', '')).lower() != 'bearer'):
         raise SignInError('Hugging Face returned an invalid sign-in credential. Try again.')
     granted = result.get('scope')
     if granted is not None and (not isinstance(granted, str) or not set(SCOPES).issubset(granted.split())):
         raise SignInError('Required permissions were not approved. Sign in again and approve repository and membership access.')
-    # Identity is verified with whoami, not an unverified ID token. Expired
-    # credentials require another browser sign-in; no refresh secret is stored.
-    return token
+    return result
+
+
+def _session(result, identifier, session_id, previous_refresh=None):
+    lifetime = result.get('expires_in')
+    if type(lifetime) is not int or lifetime <= 0:
+        raise SignInError('Hugging Face did not return a valid session lifetime.')
+    refresh = result.get('refresh_token')
+    if refresh is None:
+        refresh = previous_refresh
+    try:
+        return OAuthSession(result['access_token'], refresh,
+                            identifier, int(time.time()) + lifetime, session_id)
+    except ValueError:
+        raise SignInError('Hugging Face did not let TEMPO keep this sign-in. Try again or use an access token.') from None
+
+
+def _exchange_code(identifier, code, verifier, redirect_uri):
+    result = _request_token({
+        'grant_type': 'authorization_code', 'client_id': identifier,
+        'code': code, 'code_verifier': verifier, 'redirect_uri': redirect_uri,
+    })
+    return _session(result, identifier, secrets.token_hex(16))
+
+
+def refresh_session(session):
+    result = _request_token({
+        'grant_type': 'refresh_token', 'client_id': session.client_id,
+        'refresh_token': session.refresh_token,
+    }, refreshing=True)
+    return _session(result, session.client_id, session.session_id, session.refresh_token)
 
 
 def _tls_context():

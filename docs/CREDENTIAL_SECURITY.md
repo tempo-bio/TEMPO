@@ -10,11 +10,13 @@ When someone leaves, remove that account's access from both workspace organizati
 
 ## Browser sign-in
 
-Select your workspace organizations on the Hugging Face consent screen. Browser sign-in grants repository-content access to your personal repositories and the organizations you select, within your account's permissions. Choose **Use an access token** if you need to scope a credential to particular repositories. Sign in again if the consent expires, was revoked, or omitted a required organization. [Hugging Face tokens](https://huggingface.co/docs/hub/security-tokens)
+Select your workspace organizations on the Hugging Face consent screen. Browser sign-in grants repository-content access to your personal repositories and the organizations you select, within your account's permissions. Choose **Use an access token** if you need to scope a credential to particular repositories. [Hugging Face tokens](https://huggingface.co/docs/hub/security-tokens)
+
+After you save the account, TEMPO-C renews browser sign-in automatically, including after you reopen the app. If Account Setup says **Sign in again**, reconnect through your browser and save the account. This can happen after authorization is revoked or after upgrading from a build that saved only the access token. If verification fails while you are offline, reconnect to the internet and open Account Setup to retry.
 
 The app opens a temporary callback on `127.0.0.1`. The public client uses authorization code with PKCE (`S256`) and a random state value. It accepts a callback with the expected host, path, and state for up to three minutes. Closing or cancelling the dialog ends the attempt. Codes and verifiers stay in memory. The HTTPS token request rejects redirects and verifies the server certificate and hostname.
 
-For a developer maintaining the registered client, the callback is `http://127.0.0.1/oauth/callback` with a port selected at runtime. The scopes are `openid`, `profile`, `read-memberships`, and `write-repos`. The public client config in `tempo_oauth.py` holds the client ID. The app asks the user to sign in again when a token expires. [Workspace sign-in troubleshooting](WORKSPACE_ADMINISTRATION.md#browser-sign-in)
+For a developer maintaining the registered client, the callback is `http://127.0.0.1/oauth/callback` with a port selected at runtime. The scopes are `openid`, `profile`, `read-memberships`, and `write-repos`. The public client config in `tempo_oauth.py` holds the client ID. Browser sessions store the access token, refresh token, and expiry together in the native credential store. [Workspace sign-in troubleshooting](WORKSPACE_ADMINISTRATION.md#browser-sign-in)
 
 ## Save or replace a credential
 
@@ -30,7 +32,7 @@ To replace a saved token, clear the token field and enter the replacement. The m
 | macOS | macOS Keychain |
 | Linux desktop | Secret Service when installed and unlocked |
 
-The desktop entry is `active-token` in the `TEMPO/HuggingFace` service. TEMPO-C reads it through the native backend. Unlock the store or restore access if saving fails. Desktop sign-in, Hugging Face CLI credentials, and Colab Secrets have separate lifecycles.
+Browser sign-in uses the `TEMPO/HuggingFace/BrowserSession` service. Manually entered access tokens use `TEMPO/HuggingFace`. Unlock your credential store or restore access if saving fails. Desktop sign-in, Hugging Face CLI credentials, and Colab Secrets have separate lifecycles.
 
 If the macOS Keychain asks repeatedly for permission in a source checkout, check from the same signed Python runtime the GUI uses. For a GUI running under Rosetta, use `arch -x86_64 .venv_x86/bin/python`. A different interpreter may need its own Keychain approval.
 

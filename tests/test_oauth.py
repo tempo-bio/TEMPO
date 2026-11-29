@@ -2,6 +2,7 @@
 import base64
 import hashlib
 from http.client import HTTPConnection
+from io import BytesIO
 import json
 import ssl
 from types import SimpleNamespace
@@ -116,11 +117,47 @@ class OAuthTests(unittest.TestCase):
         return result
 
     def test_exchange_validates_bearer_and_granted_scopes(self):
-        payload = dict(access_token='fixture-access', token_type='Bearer', scope=' '.join(oauth.SCOPES))
-        self.assertEqual(self.exchange(payload), 'fixture-access')
-        for change in (dict(token_type='other'), dict(scope='profile'), dict(access_token='with spaces')):
+        payload = dict(access_token='fixture-access', refresh_token='fixture-refresh', expires_in=600,
+                       token_type='Bearer', scope=' '.join(oauth.SCOPES))
+        with patch.object(oauth.time, 'time', return_value=1000):
+            session = self.exchange(payload)
+        self.assertEqual((session.access_token, session.refresh_token, session.expires_at),
+                         ('fixture-access', 'fixture-refresh', 1600))
+        self.assertNotIn('fixture-refresh', repr(session))
+        for change in (dict(token_type='other'), dict(scope='profile'), dict(access_token='with spaces'),
+                       dict(refresh_token=None), dict(expires_in=-1)):
             with self.assertRaises(oauth.SignInError):
                 self.exchange(dict(payload, **change))
+
+    def test_refresh_uses_public_client_and_retains_an_unrotated_refresh_token(self):
+        previous = oauth.OAuthSession('previous-access', 'fixture-refresh', 'fixture-client', 1000, 'fixture-id')
+        opener = MagicMock()
+        reply = dict(access_token='next-access', token_type='bearer', expires_in=1200)
+        opener.open.return_value.__enter__.return_value.read.return_value = json.dumps(reply).encode()
+        with patch.object(oauth, 'build_opener', return_value=opener):
+            renewed = oauth.refresh_session(previous)
+        self.assertEqual(renewed.refresh_token, previous.refresh_token)
+        self.assertEqual(renewed.session_id, previous.session_id)
+        self.assertEqual(renewed.access_token, 'next-access')
+        request = opener.open.call_args.args[0]
+        self.assertEqual(parse_qs(request.data.decode()), {
+            'grant_type': ['refresh_token'], 'client_id': ['fixture-client'], 'refresh_token': ['fixture-refresh'],
+        })
+
+    def test_refresh_distinguishes_revoked_session_from_transient_provider_failure(self):
+        session = oauth.OAuthSession('fixture-access', 'fixture-refresh', 'fixture-client', 1000, 'fixture-id')
+        rejection = BytesIO(b'{"error":"invalid_grant","error_description":"fixture-refresh"}')
+        revoked = HTTPError(oauth.TOKEN_URL, 400, 'Revoked', {}, rejection)
+        opener = Mock()
+        with patch.object(oauth, 'build_opener', return_value=opener):
+            opener.open.side_effect = revoked
+            with self.assertRaisesRegex(oauth.SignInRequired, 'Sign in again') as error:
+                oauth.refresh_session(session)
+            self.assertNotIn('fixture-refresh', str(error.exception))
+            opener.open.side_effect = URLError('offline')
+            with self.assertRaisesRegex(oauth.SignInError, 'Check your connection') as error:
+                oauth.refresh_session(session)
+            self.assertNotIsInstance(error.exception, oauth.SignInRequired)
 
     def test_provider_failures_never_include_response_credentials(self):
         for failure in (URLError('secret-provider-detail'), HTTPError(oauth.TOKEN_URL, 400, 'private-code', {}, None)):
@@ -134,6 +171,8 @@ class OAuthTests(unittest.TestCase):
         token = 'hf_' + 'oauth_' + 'SyntheticCredential0123456789'
         self.assertTrue(contains_access_token(token))
         self.assertEqual(redact_credentials('Bearer ' + token), 'Bearer [redacted]')
+        for value in ('hf_oauth_fixtureHeader.fixturePayload.fixtureSignature', 'hf_oauth__refresh_FixtureToken'):
+            self.assertEqual(redact_credentials('Bearer ' + value), 'Bearer [redacted]')
 
     def test_oauth_maintainer_needs_both_admin_role_and_real_write_access(self):
         hub = object.__new__(TempoHub); hub.token = 'fixture-access'

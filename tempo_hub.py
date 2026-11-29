@@ -21,7 +21,7 @@ except ImportError:
 
 from tempo_config import tempo_preferences, get_collaboration_dir
 from tempo_credentials import safe_profile_name, contains_access_token, redact_credentials
-from tempo_secure_store import load_hf_token, CredentialStorageError
+from tempo_secure_store import load_hf_token, refresh_hf_session, CredentialStorageError
 from tempo_annotation_store import read_session, update_session
 from tempo_annotations import (validate_annotations, image_filename, canonical_image_name,
                                merge_image_records, reconcile_image_identities)
@@ -255,6 +255,7 @@ class TempoHub:
     @token.setter
     def token(self, token):
         # Explicit credentials (including Colab secrets) live only in memory.
+        self._oauth_session = None
         self.__dict__['token'] = token
         self._account_id = None
         self._identity_token = None
@@ -270,27 +271,46 @@ class TempoHub:
         self._account_id = None
         self._identity_token = None
         self._account_name = None
+        self._oauth_session = None
 
     def _init_credentials(self, *, migrate=False):
         with self._credential_lock:
             self._load_credentials(migrate=migrate)
+            self._renew_credentials()
 
     def _load_credentials(self, *, migrate=False):
         try:
-            token = load_hf_token(migrate=migrate) if HAS_HF else None
+            credential = load_hf_token(migrate=migrate) if HAS_HF else None
         except CredentialStorageError as exc:
             self._set_credentials(None)
             self._credentials_ready = False
             self.credential_error = str(exc)
             raise
-        self._set_credentials(token)
+        if credential is None or isinstance(credential, str):
+            self._set_credentials(credential)
+        else:
+            self._set_credentials(credential.access_token)
+            self._oauth_session = credential
         self._credentials_ready = True
         self.credential_error = ''
 
     def ensure_credentials(self, *, migrate=False):
         with self._credential_lock:
             if not self._credentials_ready:
-                self._init_credentials(migrate=migrate)
+                self._load_credentials(migrate=migrate)
+            self._renew_credentials()
+
+    def _renew_credentials(self):
+        session = self._oauth_session
+        if session is not None and session.needs_refresh():
+            try:
+                renewed = refresh_hf_session(session)
+            except CredentialStorageError as error:
+                self.credential_error = str(error)
+                raise
+            self._set_credentials(renewed.access_token)
+            self._oauth_session = renewed
+        self.credential_error = ''
 
     def authenticated_account(self, *, force_refresh=False):
         """Bind ownership to the immutable Hub account ID, never a lab label."""
@@ -428,9 +448,11 @@ class TempoHub:
         return records
 
     def is_maintainer(self, *, raise_on_error=False):
-        if not self.api or not self.token:
-            return False
         try:
+            if hasattr(self, '_credential_lock'):
+                self.ensure_credentials()
+            if not self.api or not self.token:
+                return False
             who = self.api.whoami(token=self.token or False)
             access = who.get('auth', {}).get('accessToken', {})
             scope = access.get('role')

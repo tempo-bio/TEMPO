@@ -5,7 +5,7 @@ Install TEMPO-C on Windows, then use Guided Setup to connect your Hugging Face a
 - **Taking over a workspace?** Verify the incoming team's permissions and notebook access before the outgoing team leaves. [Workspace administration](WORKSPACE_ADMINISTRATION.md#hand-off-workspace-responsibilities)
 - **Running training?** Verify the Colab runtime and repository IDs before starting. [Training workflow](TRAINING_WORKFLOW.md)
 
-Use the latest stable installer for ordinary onboarding. The v1.0.5 prerelease is for Windows update and migration testing. Its installed name is **TEMPO-C**. In v1.0.4 and earlier, look for **TEMPO**. [v1.0.5 trial](https://github.com/tempo-bio/TEMPO/releases/tag/v1.0.5)
+Use the latest stable installer for ordinary onboarding. Starting with v1.0.5, look for **TEMPO-C** in the Start menu. Earlier versions appear as **TEMPO**.
 
 ## Install on Windows
 

@@ -5,7 +5,7 @@ Use this procedure for TEMPO v1.0.0 or v1.0.1 installed with Inno Setup. If your
 ## Choose the migration route
 
 - **v1.0.1 with its original installer.** Use the original-installer route for a supported build. Keep the installer for offline recovery.
-- **v1.0.0, or v1.0.1 without its original installer.** Use data-only migration for a registered build the v1.0.5 repair tool recognizes. Keep the resulting data snapshots and target package. Reinstalling the old app requires its original installer. The v1.0.5 tool is available with the Windows update trial. [v1.0.5 trial downloads](https://github.com/tempo-bio/TEMPO/releases/tag/v1.0.5)
+- **v1.0.0, or v1.0.1 without its original installer.** Use data-only migration for a registered build the v1.0.5 repair tool recognizes. Keep the resulting data snapshots and target package. Reinstalling the old app requires its original installer. [v1.0.5 downloads](https://github.com/tempo-bio/TEMPO/releases/tag/v1.0.5)
 
 ## Prepare and verify before uninstalling
 

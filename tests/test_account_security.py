@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
+from types import SimpleNamespace
 
 from PyQt6.QtWidgets import QApplication, QLineEdit, QMainWindow, QPushButton
 from PyQt6.QtGui import QFont
@@ -461,6 +462,30 @@ class AccountSecurityTests(unittest.TestCase):
             view.refresh_account_indicator()
             self.assertEqual(view.account_indicator.text(), 'Signed out')
         verify.assert_not_called(); write.assert_not_called()
+
+    def test_rejected_saved_session_prompts_sign_in_without_discarding_it(self):
+        dashboard = self.dashboard_host()
+        wizard = self.view()
+        wizard.show()
+        rejected = RuntimeError(TOKEN)
+        rejected.response = SimpleNamespace(status_code=401)
+        def restore():
+            tempo_hub.token = TOKEN
+        with patch.object(tempo_hub, 'token', None), \
+             patch.object(tempo_hub, '_credentials_ready', False), \
+             patch.object(tempo_hub, 'ensure_credentials', side_effect=restore), \
+             patch.object(tempo_hub, 'authenticated_account', side_effect=rejected), \
+             patch.object(gui, 'run_background', side_effect=self.background_immediately), \
+             patch.object(setup, 'run_background', side_effect=self.background_immediately):
+            dashboard.refresh_account_indicator()
+            wizard._check_saved_token()
+            self.assertEqual(tempo_hub.token, TOKEN)
+        self.assertEqual(dashboard.account_indicator.text(), 'Sign in again')
+        self.assertIn('Account Setup', dashboard.account_indicator.toolTip())
+        self.assertEqual(wizard.lbl_token_status.text(), 'Saved token rejected')
+        self.assertIn('Sign in again', wizard.lbl_account_identity.text())
+        self.assertFalse(wizard.btn_finish.isEnabled())
+        self.assertNotIn(TOKEN, wizard.account_error.details.toPlainText())
 
 
 if __name__ == '__main__':

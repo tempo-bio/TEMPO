@@ -1,7 +1,7 @@
 """Keep access tokens out of profile labels and displayed diagnostics."""
 import re
 
-_HUB_TOKEN = re.compile(r'hf_(?:oauth_)?[A-Za-z0-9]{10,}')
+_HUB_TOKEN = re.compile(r'hf_[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)?')
 
 
 def contains_access_token(value, *secrets):

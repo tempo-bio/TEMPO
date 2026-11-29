@@ -7381,8 +7381,10 @@ class TempoDashboard(QMainWindow):
         self.account_indicator.setText('Checking account…')
         expected = {'token': token}
         def check_account():
-            tempo_hub.ensure_credentials()
-            expected['token'] = tempo_hub.token
+            try:
+                tempo_hub.ensure_credentials()
+            finally:
+                expected['token'] = tempo_hub.token
             return tempo_hub.authenticated_account(force_refresh=True) if tempo_hub.token else None
         def ready(identity, error):
             from PyQt6 import sip
@@ -7401,8 +7403,14 @@ class TempoDashboard(QMainWindow):
                             maintainer.verify_access()
                         self.refresh_account_indicator()
                     return
-                self.account_indicator.setText('Account storage unavailable' if tempo_hub.credential_error else 'Account not verified')
-                self.account_indicator.setToolTip(tempo_hub.credential_error or 'Account verification failed. Open Account Setup to reconnect.')
+                from tempo_oauth import SignInError, SignInRequired, needs_sign_in
+                if needs_sign_in(error):
+                    self.account_indicator.setText('Sign in again')
+                    self.account_indicator.setToolTip(str(SignInRequired()))
+                else:
+                    self.account_indicator.setText('Account storage unavailable' if tempo_hub.credential_error else 'Account not verified')
+                    detail = str(error) if isinstance(error, SignInError) else 'Account verification failed. Check your connection and retry in Account Setup.'
+                    self.account_indicator.setToolTip(tempo_hub.credential_error or detail)
             elif not identity:
                 self.account_indicator.setText('Signed out')
                 self.account_indicator.setToolTip('Open Account Setup to sign in.')

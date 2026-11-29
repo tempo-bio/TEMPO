@@ -217,8 +217,9 @@ class SetupWizardDialog(QDialog):
         self._oauth_generation = 0
         self._oauth_attempt = None
         self._oauth_preparing = False
-        self._pending_oauth_token = None
+        self._pending_oauth_session = None
         self._pending_oauth_name = None
+        self._saved_sign_in_required = False
         self._oauth_client_id = tempo_oauth.client_id()
         self._model_task = None
         self._diagnostics_task = None
@@ -807,22 +808,26 @@ class SetupWizardDialog(QDialog):
         token = tempo_hub.token
         verified = bool(token and getattr(tempo_hub, '_identity_token', None) == token
                         and getattr(tempo_hub, '_account_id', None))
-        self.lbl_account_identity.setText('Signed in as ' + tempo_hub.get_account_display_name()
-                                         if verified and not error else '')
-        self.lbl_account_identity.setVisible(self.account_only and verified and not error
-                                            and not self._pending_oauth_token)
+        text = ''
+        if not self._pending_oauth_session:
+            if self._saved_sign_in_required:
+                text = 'Sign in again to reconnect your Hugging Face account.'
+            elif self.account_only and verified and not error:
+                text = 'Signed in as ' + tempo_hub.get_account_display_name()
+        self.lbl_account_identity.setText(text)
+        self.lbl_account_identity.setVisible(bool(text))
 
     def _update_save_action(self, *_):
         if not hasattr(self, 'btn_finish'):
             return
-        available = bool(self._pending_oauth_token or self.txt_token.replacement_token()
-                         or tempo_hub.token or not tempo_hub._credentials_ready)
+        available = (self._pending_oauth_session or self.txt_token.replacement_token()
+                     or (not self._saved_sign_in_required and (tempo_hub.token or not tempo_hub._credentials_ready)))
         self.btn_finish.setEnabled(bool(self.txt_collab_id.text().strip()) and available
                                    and not self._oauth_preparing and self._oauth_attempt is None)
 
     def _toggle_manual_sign_in(self):
         self._cancel_browser_sign_in()
-        self._pending_oauth_token = self._pending_oauth_name = None
+        self._pending_oauth_session = self._pending_oauth_name = None
         visible = self.manual_account_fields.isHidden()
         self.manual_account_fields.setVisible(visible)
         self.btn_manual_sign_in.setText('Use browser sign-in' if visible else 'Use an access token')
@@ -841,6 +846,11 @@ class SetupWizardDialog(QDialog):
         self.oauth_status.setText(text)
         self.oauth_status.setVisible(bool(text))
 
+    @property
+    def _pending_oauth_token(self):
+        session = self._pending_oauth_session
+        return session.access_token if session is not None else None
+
     def _cancel_browser_sign_in(self):
         self._oauth_generation += 1
         if self._oauth_attempt is not None:
@@ -854,7 +864,7 @@ class SetupWizardDialog(QDialog):
 
     def _discard_browser_sign_in(self, *_):
         self._cancel_browser_sign_in()
-        self._pending_oauth_token = self._pending_oauth_name = None
+        self._pending_oauth_session = self._pending_oauth_name = None
 
     def _begin_browser_sign_in(self):
         from PyQt6 import sip
@@ -865,7 +875,7 @@ class SetupWizardDialog(QDialog):
             return
         self._invalidate_token_check()
         self.account_error.clear()
-        self._pending_oauth_token = self._pending_oauth_name = None
+        self._pending_oauth_session = self._pending_oauth_name = None
         self._oauth_generation += 1
         generation = self._oauth_generation
         self._oauth_preparing = True
@@ -899,7 +909,8 @@ class SetupWizardDialog(QDialog):
             self._set_oauth_status(f'In your browser, approve access to {names}, then return here. You can cancel here.')
 
             def authenticate():
-                token = attempt.wait()
+                session = attempt.wait()
+                token = session.access_token
                 try:
                     from huggingface_hub import HfApi
                     api = HfApi(token=token)
@@ -914,7 +925,7 @@ class SetupWizardDialog(QDialog):
                     name = safe_profile_name(who.get('name'), token)
                     if not name:
                         raise ValueError('The connected account could not be identified.')
-                    return token, name
+                    return session, name
                 except Exception:
                     raise tempo_oauth.SignInError(
                         'Workspace access could not be confirmed. Approve the workspace organizations in Hugging Face '
@@ -935,7 +946,7 @@ class SetupWizardDialog(QDialog):
                     self.account_error.set_error('Your account or workspace changed. Start sign-in again.',
                                                  tempo_oauth.SignInError('The sign-in result no longer matches the active workspace.'))
                     return
-                self._pending_oauth_token, self._pending_oauth_name = result
+                self._pending_oauth_session, self._pending_oauth_name = result
                 self.manual_account_fields.hide()
                 self.btn_manual_sign_in.setText('Use an access token')
                 self.txt_token.set_saved_present(bool(tempo_hub.token))
@@ -955,6 +966,8 @@ class SetupWizardDialog(QDialog):
         verified = bool(token and getattr(tempo_hub, '_identity_token', None) == token and getattr(tempo_hub, '_account_id', None))
         if tempo_hub.credential_error or isinstance(error, CredentialStorageError):
             status = 'Saved token unavailable'
+        elif self._saved_sign_in_required:
+            status = 'Saved token rejected'
         elif error:
             status = 'Token saved, verification failed' if token else 'No token saved'
         elif not tempo_hub._credentials_ready:
@@ -992,8 +1005,10 @@ class SetupWizardDialog(QDialog):
         expected = {'token': tempo_hub.token}
         self.lbl_token_status.setText('Checking token…' if tempo_hub.token else 'Checking saved token…')
         def check():
-            tempo_hub.ensure_credentials()
-            expected['token'] = tempo_hub.token
+            try:
+                tempo_hub.ensure_credentials()
+            finally:
+                expected['token'] = tempo_hub.token
             return tempo_hub.authenticated_account(force_refresh=True) if tempo_hub.token else None
         def ready(identity, error):
             if sip.isdeleted(self) or generation != self._token_status_generation:
@@ -1006,9 +1021,12 @@ class SetupWizardDialog(QDialog):
                 self._refresh_account_identity()
                 self._check_saved_token()
                 return
+            self._saved_sign_in_required = tempo_oauth.needs_sign_in(error)
             self._refresh_token_status(error)
             self._refresh_account_identity(error)
-            if error and not self.account_error.summary.text():
+            if self._saved_sign_in_required:
+                self.account_error.clear()
+            elif error and not self.account_error.summary.text():
                 message = 'Saved credentials could not be opened.' if isinstance(error, CredentialStorageError) else 'Could not verify the saved token.'
                 self.account_error.set_error(message, error, secrets=(tempo_hub.token,))
         run_background(check, ready)
@@ -1041,9 +1059,12 @@ class SetupWizardDialog(QDialog):
             return
         recovery = 'Sign in with Hugging Face or enter an access token before saving.'
         try:
-            if not new_token and not tempo_hub._credentials_ready:
-                recovery = 'The saved account could not be opened. Unlock secure storage and retry.'
-                run_task(self, 'Opening saved account securely…', lambda: tempo_hub.ensure_credentials(migrate=True))
+            if not new_token and (token or not tempo_hub._credentials_ready):
+                recovery = 'The saved account could not be opened. Review the details and try again.'
+                if tempo_hub._credentials_ready:
+                    run_read_task(self, 'Opening saved account…', tempo_hub.ensure_credentials)
+                else:
+                    run_task(self, 'Opening saved account securely…', lambda: tempo_hub.ensure_credentials(migrate=True))
                 token = tempo_hub.token
             if not token:
                 self.txt_token.setFocus()
@@ -1073,12 +1094,18 @@ class SetupWizardDialog(QDialog):
                 # Validate remotely before replacing the OS-protected credential.
                 recovery = 'Cloud credentials could not be saved. Review the details and retry saving your account.'
                 if new_token:
-                    run_task(self, 'Saving account securely…', lambda: save_hf_token(token))
-                recovery = ('Cloud credentials were saved, but the account connection could not be refreshed. Review the details and save again.'
-                            if new_token else 'The saved account connection could not be refreshed. Review the details and try again.')
-                tempo_hub._init_credentials()
+                    if self._pending_oauth_session is not None:
+                        session = self._pending_oauth_session
+                        run_task(self, 'Saving account securely…', lambda: save_hf_token(token, session=session))
+                    else:
+                        run_task(self, 'Saving account securely…', lambda: save_hf_token(token))
+                    recovery = 'Cloud credentials were saved, but the account connection could not be refreshed. Review the details and save again.'
+                    run_task(self, 'Opening saved account securely…', tempo_hub._init_credentials)
+                else:
+                    recovery = 'The saved account connection could not be refreshed. Review the details and try again.'
                 run_read_task(self, 'Identifying the connected account…', tempo_hub.authenticated_account)
-                self._pending_oauth_token = self._pending_oauth_name = None
+                self._pending_oauth_session = self._pending_oauth_name = None
+                self._saved_sign_in_required = False
                 self._set_oauth_status('')
                 self._refresh_account_identity()
                 self.txt_token.mark_saved()

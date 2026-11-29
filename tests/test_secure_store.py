@@ -1,14 +1,17 @@
 """Native-store selection, fail-closed saves and isolated legacy migration."""
 import configparser
 import copy
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 import tempo_secure_store as store
+from tempo_oauth import OAuthSession, SignInError, SignInRequired
 from tempo_hub import TempoHub
 
 TOKEN = 'hf_SYNTHETICSecureStore0123456789'
@@ -18,25 +21,36 @@ OTHER = 'hf_SYNTHETICOtherAccount0123456789'
 class MemoryVault:
     def __init__(self, value=None):
         self.value = value
+        self.browser = None
         self.writes = []
 
     def get_password(self, service, account):
-        return self.value
+        return self.value if service == store.SERVICE else self.browser
 
     def set_password(self, service, account, value):
-        self.writes.append(value); self.value = value
+        self.writes.append(value)
+        if service == store.SERVICE:
+            self.value = value
+        else:
+            self.browser = value
 
     def delete_password(self, service, account):
-        self.value = None
+        if service == store.SERVICE:
+            self.value = None
+        else:
+            self.browser = None
 
 
 class SecureStoreTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name) / 'legacy'
+        self.root.mkdir()
         self.active, self.saved = self.root / 'token', self.root / 'stored_tokens'
         self.vault = MemoryVault()
         for p in (patch.object(store, 'native_backend', return_value=self.vault),
+                  patch.object(store, '_pending_refresh', None),
+                  patch('tempo_config.CONFIG_DIR', self.root.parent / 'config'),
                   patch.object(store, 'legacy_paths', return_value=(self.active, self.saved))):
             p.start(); self.addCleanup(p.stop)
 
@@ -111,7 +125,7 @@ class SecureStoreTests(unittest.TestCase):
     def test_failed_read_back_restores_previous_vault_and_preserves_files(self):
         self.seed(); self.vault.value = OTHER
         reads = iter([OTHER, OTHER, 'wrong-value', OTHER])
-        with patch.object(self.vault, 'get_password', side_effect=lambda *a: next(reads)):
+        with patch.object(self.vault, 'get_password', side_effect=lambda service, account: next(reads) if service == store.SERVICE else None):
             with self.assertRaises(store.CredentialStorageError): store.save_hf_token(TOKEN)
         self.assertEqual(self.vault.value, OTHER)
         self.assertEqual(self.active.read_text(), TOKEN)
@@ -119,7 +133,7 @@ class SecureStoreTests(unittest.TestCase):
 
     def test_first_save_verification_failure_removes_unverified_vault_entry(self):
         reads = iter([None, None, 'wrong-value', 'wrong-value', None])
-        with patch.object(self.vault, 'get_password', side_effect=lambda *a: next(reads)):
+        with patch.object(self.vault, 'get_password', side_effect=lambda service, account: next(reads) if service == store.SERVICE else None):
             with self.assertRaises(store.CredentialStorageError): store.save_hf_token(TOKEN)
         self.assertIsNone(self.vault.value)
         self.assertEqual(list(self.root.iterdir()), [])
@@ -212,6 +226,101 @@ class SecureStoreTests(unittest.TestCase):
             self.assertIsNone(hub.token)
             hub = TempoHub(token=TOKEN); hub._online()
             self.assertEqual(hub.token, TOKEN)
+
+    def test_browser_session_survives_reopen_and_renews_through_the_hub(self):
+        now = int(time.time())
+        first = OAuthSession(TOKEN, 'fixture-refresh', 'fixture-client', now + 600, 'fixture-session')
+        renewed = OAuthSession(OTHER, 'rotated-refresh', 'fixture-client', now + 1200, first.session_id)
+        store.save_hf_token(TOKEN, session=first)
+        self.assertIsNone(self.vault.get_password(store.SERVICE, store.ACCOUNT))
+        with patch('tempo_oauth.refresh_session', return_value=renewed) as refresh, \
+             patch('tempo_hub.HfApi') as api:
+            api.return_value.whoami.return_value = {'id': 'fixture-user', 'name': 'researcher'}
+            reopened = TempoHub()
+            self.assertEqual(reopened.authenticated_account(), 'hf:fixture-user')
+            api.return_value.whoami.assert_called_once_with(token=TOKEN)
+            refresh.assert_not_called()
+            with patch('tempo_oauth.time.time', return_value=now + 601):
+                second_reopen = TempoHub()
+                self.assertEqual(second_reopen.authenticated_account(), 'hf:fixture-user')
+                api.return_value.whoami.assert_called_with(token=OTHER)
+                self.assertEqual(store.load_hf_token(), renewed)
+                self.assertEqual(reopened.authenticated_account(), 'hf:fixture-user')
+                self.assertEqual(reopened.token, OTHER)
+            refresh.assert_called_once_with(first)
+        self.assertFalse(self.active.exists())
+        self.assertFalse(self.saved.exists())
+        store.delete_hf_token()
+        self.assertIsNone(store.load_hf_token())
+
+    def test_concurrent_renewal_writes_one_rotation_and_stale_session_cannot_replace_new_account(self):
+        first = OAuthSession(TOKEN, 'fixture-refresh', 'fixture-client', 10, 'fixture-session')
+        renewed = OAuthSession(OTHER, 'rotated-refresh', 'fixture-client', int(time.time()) + 600, first.session_id)
+        store.save_hf_token(TOKEN, session=first)
+        with patch('tempo_oauth.refresh_session', return_value=renewed) as refresh, ThreadPoolExecutor(2) as workers:
+            self.assertEqual(list(workers.map(store.refresh_hf_session, (first, first))), [renewed, renewed])
+        refresh.assert_called_once_with(first)
+        self.assertEqual(store.load_hf_token(), renewed)
+        store.save_hf_token(TOKEN)
+        with self.assertRaises(SignInRequired):
+            store.refresh_hf_session(first)
+        self.assertEqual(store.load_hf_token(), TOKEN)
+
+    def test_failed_renewal_keeps_saved_session_for_retry(self):
+        first = OAuthSession(TOKEN, 'fixture-refresh', 'fixture-client', 10, 'fixture-session')
+        renewed = OAuthSession(OTHER, 'rotated-refresh', 'fixture-client', int(time.time()) + 600, first.session_id)
+        store.save_hf_token(TOKEN, session=first)
+        hub = TempoHub()
+        with patch('tempo_oauth.refresh_session', side_effect=[SignInError('Offline'), renewed]) as refresh:
+            with self.assertRaisesRegex(SignInError, 'Offline'):
+                hub.ensure_credentials()
+            self.assertEqual(store.load_hf_token(), first)
+            hub.ensure_credentials()
+        self.assertEqual(hub.token, OTHER)
+        self.assertEqual(refresh.call_count, 2)
+
+    def test_failed_vault_write_retries_the_rotated_credential_without_another_exchange(self):
+        first = OAuthSession(TOKEN, 'fixture-refresh', 'fixture-client', 10, 'fixture-session')
+        renewed = OAuthSession(OTHER, 'rotated-refresh', 'fixture-client', int(time.time()) + 600, first.session_id)
+        store.save_hf_token(TOKEN, session=first)
+        with patch('tempo_oauth.refresh_session', return_value=renewed) as refresh:
+            with patch.object(store, '_write_verified', side_effect=store.CredentialStorageError('Locked')):
+                with self.assertRaises(store.CredentialStorageError):
+                    store.refresh_hf_session(first)
+            self.assertEqual(store.load_hf_token(), first)
+            self.assertEqual(store.refresh_hf_session(first), renewed)
+            refresh.assert_called_once_with(first)
+
+    def test_new_sign_in_replaces_an_unreadable_old_session(self):
+        self.vault.browser = '{"version":2}'
+        with self.assertRaises(store.InvalidSavedSession):
+            store.load_hf_token()
+        store.save_hf_token(TOKEN)
+        self.assertEqual(store.load_hf_token(), TOKEN)
+        self.assertIsNone(self.vault.browser)
+
+    def test_browser_save_can_retry_when_retiring_the_previous_token_fails(self):
+        store.save_hf_token(OTHER)
+        session = OAuthSession(TOKEN, 'fixture-refresh', 'fixture-client', int(time.time()) + 600, 'fixture-session')
+        with patch.object(self.vault, 'delete_password', side_effect=OSError('locked')):
+            with self.assertRaises(store.CredentialStorageError):
+                store.save_hf_token(TOKEN, session=session)
+        self.assertEqual(store.load_hf_token(), OTHER)
+        store.save_hf_token(TOKEN, session=session)
+        self.assertIsNone(self.vault.value)
+        self.assertEqual(store.load_hf_token(), session)
+
+    def test_manual_sign_in_supersedes_a_saved_browser_session(self):
+        session = OAuthSession(TOKEN, 'fixture-refresh', 'fixture-client', 10, 'fixture-session')
+        store.save_hf_token(TOKEN, session=session)
+        # An older build only knows how to write the original access-token entry.
+        self.vault.set_password(store.SERVICE, store.ACCOUNT, OTHER)
+        self.assertEqual(store.load_hf_token(), OTHER)
+        with self.assertRaises(SignInRequired):
+            store.refresh_hf_session(session)
+        store.delete_hf_token()
+        self.assertIsNone(self.vault.value)
+        self.assertIsNone(self.vault.browser)
 
     def test_failed_hub_loading_is_fail_closed_and_can_retry(self):
         hub = TempoHub()

@@ -73,9 +73,7 @@ To create a profile for your microscope, follow [Calibrate Focus Beta](#calibrat
 
 ## Calibrate Focus Beta
 
-These steps require a build with **Focus Calibration…** in Acquisition. The
-published v1.0.4 and v1.0.5 installers predate this window. In a build with
-the window, choose **Acquisition → Focus Calibration…**. Calibrate for the camera and
+Choose **Acquisition → Focus Calibration…**. Calibrate for the camera and
 microscope settings you intend to use live. Keep the objective, illumination,
 exposure, gain, binning, and image size or ROI fixed while collecting planes.
 
