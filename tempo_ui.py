@@ -849,6 +849,7 @@ QTextEdit[filename="true"] {{ background: transparent; border: none; padding: 0;
 QAbstractItemView::item:selected {{ background: {t['highlight']}; color: {t['highlighted_text']}; }}
 QGroupBox {{ border: 1px solid {t['border']}; border-radius: 4px; margin-top: 9px; padding-top: 4px; background: {t['alternate_base']}; }}
 QGroupBox::title {{ subcontrol-origin: margin; left: 9px; padding: 0 4px; color: {t['window_text']}; }}
+QWidget#annotationTotalsDivider {{ background: {t['border']}; }}
 QTabWidget::pane {{ border: 1px solid {t['border']}; background: {t['window']}; }}
 QTabBar::tab {{ padding: 7px 10px; background: {t['tab_bg']}; color: {t['tab_text']}; }}
 QTabBar::tab:selected {{ background: {t['tab_selected_bg']}; color: {t['tab_selected_text']}; }}

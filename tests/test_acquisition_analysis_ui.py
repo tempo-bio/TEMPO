@@ -21,6 +21,67 @@ class AcquisitionAnalysisTests(unittest.TestCase):
             patcher=patch.object(gui.tempo_backend,key,str(Path(directory.name)/name))
             patcher.start();self.addCleanup(patcher.stop)
 
+    def test_firmware_installer_recovers_after_unprogrammed_board_handshake(self):
+        from tempo_capture_ui import FirmwareWorker
+        from tempo_stimulation import PacerService
+        from tests.test_stimulation import TranscriptPort
+
+        port = TranscriptPort()
+        port.write = lambda payload: len(payload)
+        service = PacerService(serial_factory=lambda *args, **kwargs: port)
+        with self.assertRaises(TimeoutError):
+            service.connect('fixture').result(4)
+        worker = FirmwareWorker(service, 'fixture')
+        self.addCleanup(worker.deleteLater)
+        flashed_port = TranscriptPort()
+        commands = []
+        result = []
+        worker.outcome.connect(result.append)
+
+        def run(args, **kwargs):
+            self.assertTrue(port.closed)
+            commands.append(args[0])
+            build = Path(args[args.index('--build-path') + 1])
+            binary = build / 'tempo_pacer.ino.bin'
+            if args[0] == 'compile':
+                binary.write_bytes(b'compiled sketch fixture')
+            else:
+                self.assertEqual(binary.read_bytes(), b'compiled sketch fixture')
+                self.assertFalse(kwargs['cancellable'])
+
+        with tempfile.TemporaryDirectory() as scratch:
+            worker.installer.root = Path(scratch)
+            with patch.object(worker.installer, 'prepare'), \
+                 patch.object(worker.installer, 'identify', return_value={}), \
+                 patch.object(worker.installer, 'run', side_effect=run), \
+                 patch('tempo_stimulation.PacerService',
+                       side_effect=lambda: PacerService(serial_factory=lambda *args, **kwargs: flashed_port)):
+                worker.run()
+        self.assertTrue(port.closed)
+        self.assertEqual(commands, ['compile', 'upload'])
+        self.assertEqual(flashed_port.commands[0], 'hello')
+        self.assertEqual(flashed_port.commands[-1], 'stop')
+        self.assertTrue(flashed_port.closed)
+        self.assertEqual(result, [None])
+        self.assertEqual(worker.verified_port, 'fixture')
+
+    def test_firmware_dialog_shows_upload_failure_without_the_connect_error(self):
+        from tempo_capture_ui import FirmwareDialog
+        from tempo_firmware import FirmwareSetupError
+
+        view = gui.CaptureTab()
+        self.addCleanup(close_and_dispose, view)
+        dialog = FirmwareDialog(view.capture_controls)
+        self.addCleanup(close_and_dispose, dialog)
+        dialog.status.setText('Uploading firmware. Keep the Arduino connected…')
+        error = FirmwareSetupError('Firmware upload failed. Check the USB connection.',
+                                   RuntimeError('dfu-util: LIBUSB_ERROR_ACCESS'))
+        dialog.completed(error)
+        self.assertEqual(dialog.status.text(), '')
+        self.assertEqual(dialog.error.summary.text(), 'Firmware upload failed. Check the USB connection.')
+        self.assertIn('LIBUSB_ERROR_ACCESS', dialog.error.details.toPlainText())
+        self.assertTrue(dialog.install_button.isEnabled())
+
     def test_advanced_properties_only_appear_after_discovery(self):
         view = gui.CaptureTab(); self.addCleanup(close_and_dispose, view)
         self.assertTrue(view.prop_group.isHidden())

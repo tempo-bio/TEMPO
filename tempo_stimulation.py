@@ -67,7 +67,7 @@ class PacerStatus:
     def parse(cls, reply):
         protocol = reply.get('protocol')
         if reply.get('device') != 'TEMPO_AU26_V2' or protocol not in SUPPORTED_PROTOCOLS:
-            raise ConnectionError('Install TEMPO’s V2 firmware on the Uno R4 Minima, then reconnect.')
+            raise ConnectionError('The board reported an incompatible stimulation protocol.')
         mode = reply.get('mode')
         if mode not in ('REST_DISCHARGE', 'PACING', 'CONSTANT_STIM', 'SQUARE_10HZ', 'DISCONNECTED_HIZ'):
             raise ConnectionError('The stimulator returned an unknown output state.')
@@ -191,6 +191,7 @@ class PacerService:
         self._guard = threading.Lock()
         self._generation = 0
         self._closing = threading.Event()
+        self._serial_released = threading.Event()
         self._thread = None
         self._board = None
         self._rx = bytearray()
@@ -234,6 +235,18 @@ class PacerService:
             self.closed.set_result(None)
         return self.closed
 
+    def release_for_firmware(self):
+        """Release a board that may never have answered a TEMPO command."""
+        try:
+            self.close().result(timeout=3)
+        except Exception:
+            # An unprogrammed board cannot acknowledge the handshake or the
+            # final stop. Only proceed once its port was actually released and
+            # no successful handshake ever enabled TEMPO output on this link.
+            if (not self._serial_released.is_set() or not self.ready.done()
+                    or self.ready.exception() is None):
+                raise
+
     def _exchange(self, command, timeout=.8):
         request_id = next(self._ids)
         payload = f'{request_id} {command}\n'.encode('ascii')
@@ -258,7 +271,7 @@ class PacerService:
             chunk = self._board.read(512)
             self._rx.extend(chunk)
             if len(self._rx) > 8192:
-                raise ConnectionError('Invalid or incompatible stimulator response. Install TEMPO’s V2 firmware.')
+                raise ConnectionError('The board returned an invalid stimulation response.')
             while b'\n' in self._rx:
                 raw, _, remainder = self._rx.partition(b'\n')
                 self._rx[:] = remainder
@@ -297,7 +310,7 @@ class PacerService:
                 # Investigation requests use this same port owner and heartbeat.
                 # Ordinary stimulation callers retain their existing status API.
                 return reply if command.startswith('si1 ') else status
-        raise TimeoutError('No matching stimulator acknowledgment. Output is unconfirmed; install TEMPO’s V2 firmware if needed.')
+        raise TimeoutError('The board did not acknowledge the stimulation command. Output is unconfirmed.')
 
     def _send_sync(self):
         if self._board is None:
@@ -452,6 +465,10 @@ class PacerService:
                         self._board.close()
                     except Exception as exc:
                         failure = failure or exc
+                    else:
+                        self._serial_released.set()
+            else:
+                self._serial_released.set()
             while not self._queue.empty():
                 *_, future = self._queue.get_nowait()
                 future.set_exception(ConnectionError('Stimulator connection closed.'))

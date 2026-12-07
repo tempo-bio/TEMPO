@@ -168,6 +168,17 @@ class StimulationTests(unittest.TestCase):
         with self.assertRaises(OSError): service.submit('pace').result(2)
         with self.assertRaises(OSError): service.closed.result(2)
         self.assertIsNone(service.status); self.assertFalse(service.connected)
+        with self.assertRaises(OSError): service.release_for_firmware()
+
+    def test_failed_handshake_with_unreleased_port_blocks_firmware_setup(self):
+        port = TranscriptPort()
+        port.fail = True
+        def close():
+            raise OSError('Serial port could not close')
+        port.close = close
+        service = PacerService(serial_factory=lambda *args, **kwargs: port)
+        with self.assertRaises(OSError): service.connect('fixture').result(3)
+        with self.assertRaises(OSError): service.release_for_firmware()
 
 
 if __name__=='__main__': unittest.main()

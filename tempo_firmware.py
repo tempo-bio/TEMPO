@@ -31,6 +31,12 @@ def pacing_sketch_path():
     return Path(__file__).resolve().parent / 'firmware' / 'tempo_pacer' / 'tempo_pacer.ino'
 
 
+class FirmwareSetupError(RuntimeError):
+    def __init__(self, summary, error):
+        super().__init__(str(error))
+        self.summary = summary
+
+
 class FirmwareInstaller:
     def __init__(self, root, progress=lambda text: None, cancelled=None, platform_key=None):
         self.root = Path(root)
@@ -132,7 +138,7 @@ class FirmwareInstaller:
             output.seek(0)
             text = output.read().decode('utf-8',errors='replace')
         if process.returncode:
-            raise RuntimeError('Arduino setup failed. Check the USB cable and board; close other serial applications, then retry.\n' + text[-6000:])
+            raise RuntimeError(text[-6000:].strip() or f'Arduino CLI exited with code {process.returncode}.')
         return text
 
     def prepare(self):
@@ -160,26 +166,50 @@ class FirmwareInstaller:
 
     def install(self, port, sketch, verify=None):
         if not port: raise ValueError('Choose the Uno R4 Minima serial port.')
-        self.prepare()
-        original_board = self.identify(port)
-        original_properties = (original_board or {}).get('port',{}).get('properties',{})
-        self.serial_number = original_properties.get('serialNumber')
-        self.progress('Compiling TEMPO stimulation firmware…')
-        self.run(['compile','--fqbn',FQBN,'--warnings','all',str(sketch)],timeout=300)
-        board = self.identify(port)
-        new_properties = (board or {}).get('port',{}).get('properties',{})
-        if original_properties.get('serialNumber') and original_properties.get('serialNumber') != new_properties.get('serialNumber'):
-            raise RuntimeError('The selected Arduino changed during setup. Choose its port and start again.')
-        # Never cancel a flash halfway through; the dialog keeps close disabled.
-        with self._phase_lock:
-            self._check()
-            self.uploading = True
+        failure = 'Could not prepare the Arduino tools. Check your internet connection and retry.'
         try:
-            self.progress('Uploading firmware. Keep the Arduino connected…')
-            self.run(['upload','--port',port,'--fqbn',FQBN,str(sketch)],timeout=120,cancellable=False)
-            self.progress('Reconnecting and verifying the firmware…')
-            if verify is not None:
-                port = verify(port) or port
+            self.serial_number = None
+            self.prepare()
+            failure = 'Could not identify the Uno R4 Minima. Refresh the ports in Stimulation, then reopen setup.'
+            board = self.identify(port)
+            self.serial_number = (board or {}).get('port', {}).get('properties', {}).get('serialNumber')
+            failure = 'TEMPO-C could not compile the bundled sketch.'
+            with tempfile.TemporaryDirectory(prefix='tempo-firmware-', dir=self.root) as build:
+                self.progress('Compiling TEMPO stimulation firmware…')
+                self.run(['compile', '--fqbn', FQBN, '--warnings', 'all', '--build-path', build, str(sketch)],
+                         timeout=300)
+                failure = 'The selected Arduino changed or disconnected. Refresh the ports and retry.'
+                board = self.identify(port)
+                serial_number = (board or {}).get('port', {}).get('properties', {}).get('serialNumber')
+                if self.serial_number and self.serial_number != serial_number:
+                    raise RuntimeError('The USB serial number changed during compilation.')
+                # Keep the port and the compiled binary bound to this upload.
+                # The dialog keeps close disabled through verification.
+                with self._phase_lock:
+                    self._check()
+                    self.uploading = True
+                failure = 'Firmware upload failed. Close other apps using the board and check the USB connection.'
+                self.progress('Uploading firmware. Keep the Arduino connected…')
+                try:
+                    self.run(['upload', '--port', port, '--fqbn', FQBN, '--build-path', build, str(sketch)],
+                             timeout=120, cancellable=False)
+                except RuntimeError as error:
+                    detail = str(error).lower()
+                    if 'no dfu capable usb device' in detail:
+                        failure = ('Could not find the Uno in bootloader mode. Close setup, press Reset twice quickly, '
+                                   'then refresh the ports in Stimulation.')
+                    elif 'libusb_error_access' in detail and self.platform_key[0] == 'Windows':
+                        failure = 'Windows denied access to the Uno’s bootloader. Check its USB driver, then retry.'
+                    raise
+                failure = ('Upload finished. TEMPO-C could not verify the board after restart. '
+                           'Refresh the ports in Stimulation and reconnect.')
+                self.progress('Reconnecting and verifying the firmware…')
+                if verify is not None:
+                    port = verify(port) or port
+        except InterruptedError:
+            raise
+        except Exception as error:
+            raise FirmwareSetupError(failure, error) from error
         finally:
             self.uploading = False
         return port
@@ -208,4 +238,4 @@ def verify_firmware(port, serial_number=None, investigation=False):
             except Exception: pass
             last_error = exc
             time.sleep(.5)
-    raise RuntimeError('Upload finished, but TEMPO could not verify the firmware. Refresh ports and reconnect the stimulator. ' + str(last_error))
+    raise RuntimeError(str(last_error)) from last_error

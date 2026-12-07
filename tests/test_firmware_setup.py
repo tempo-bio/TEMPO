@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 import zipfile
 import yaml
-from tempo_firmware import FirmwareInstaller,FQBN,CORE_VERSION
+from tempo_firmware import FirmwareInstaller, FirmwareSetupError, FQBN, CORE_VERSION
 
 
 class FirmwareSetupTests(unittest.TestCase):
@@ -25,11 +25,19 @@ class FirmwareSetupTests(unittest.TestCase):
 
     def test_correct_board_is_compiled_uploaded_and_verified_in_order(self):
         events=[]
+        paths = []
         self.installer.prepare=lambda: events.append('prepare')
         self.installer.identify=lambda port: events.append('identify:'+port)
-        self.installer.run=lambda args,**kwargs: events.append(args[0])
+        def run(args, **kwargs):
+            events.append(args[0])
+            build = Path(args[args.index('--build-path') + 1])
+            self.assertTrue(build.is_dir())
+            paths.append(build)
+        self.installer.run = run
         self.installer.install('fixture','sketch',lambda port: events.append('verify:'+port))
         self.assertEqual(events,['prepare','identify:fixture','compile','identify:fixture','upload','verify:fixture'])
+        self.assertEqual(paths[0], paths[1])
+        self.assertFalse(paths[0].exists())
         self.assertFalse(self.installer.uploading)
 
     def test_compile_failure_never_uploads(self):
@@ -38,6 +46,26 @@ class FirmwareSetupTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'compile failed'): self.installer.install('fixture','sketch')
         self.assertEqual(self.installer.run.call_count,1)
         self.assertEqual(self.installer.run.call_args.args[0][0],'compile')
+
+    def test_upload_and_verification_failures_identify_the_failed_stage(self):
+        self.installer.prepare = Mock()
+        self.installer.identify = Mock(return_value={})
+        self.installer.run = Mock(side_effect=[None, RuntimeError('dfu-util: upload failed')])
+        verify = Mock()
+        with self.assertRaises(FirmwareSetupError) as upload:
+            self.installer.install('fixture', 'sketch', verify)
+        self.assertIn('Firmware upload failed', upload.exception.summary)
+        self.assertEqual(str(upload.exception), 'dfu-util: upload failed')
+        verify.assert_not_called()
+        self.assertFalse(self.installer.uploading)
+
+        self.installer.run = Mock()
+        verify.side_effect = TimeoutError('The board did not acknowledge the stimulation command.')
+        with self.assertRaises(FirmwareSetupError) as verification:
+            self.installer.install('fixture', 'sketch', verify)
+        self.assertIn('Upload finished', verification.exception.summary)
+        self.assertIn('could not verify', verification.exception.summary)
+        self.assertFalse(self.installer.uploading)
 
     def test_cancellation_before_flashing_retains_current_firmware(self):
         self.installer.cancelled.set()

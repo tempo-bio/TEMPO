@@ -120,11 +120,13 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(path.read_text(), '{broken')
         self.assertFalse(self.view.btn_import.isEnabled())
         self.assertFalse(self.view.btn_retry_annotation_load.isHidden())
+        self.assertEqual(self.view.total_count_labels['Dead'].text(), 'Dead: —')
         path.write_text(json.dumps(original))
         with patch.object(self.view, 'refresh_universal_file_list'):
             self.view.retry_annotation_load()
         self.assertTrue(self.view.btn_import.isEnabled())
         self.assertTrue(self.view.btn_retry_annotation_load.isHidden())
+        self.assertEqual(self.view.total_count_labels['Dead'].text(), 'Dead: 1')
         self.view.save_universal_annotations()
         self.assertEqual(json.loads(path.read_text()), original)
 
@@ -389,6 +391,111 @@ class DesktopTests(unittest.TestCase):
         self.view.refresh_universal_file_list(refresh=False)
         self.assertIn('Reserved by you · 1 annotation', self.view.list_files.item(0).text())
 
+    def test_image_counts_stay_per_image_when_reserved_and_edited(self):
+        polygon = [[12, 12], [18, 12], [15, 18]]
+
+        def boxes(healthy, dead):
+            return ([{'class_id': 0, 'polygon': polygon}] * healthy
+                    + [{'class_id': 1, 'polygon': polygon}] * dead)
+
+        selected = {'boxes': boxes(33, 53)}
+        self.view.universal_annotations = {
+            'submitted.png': {'status': 'submitted', 'boxes': boxes(64, 80)},
+            'approved.png': {'status': 'approved', 'boxes': boxes(48, 90)},
+            'released.png': {'status': 'available', 'boxes': boxes(20, 45) + [
+                {'class_id': 0, 'polygon': polygon, 'requires_viability_review': True}] * 6},
+        }
+        self.manifest['images'] = {
+            'a.png': {'status': 'available'},
+            'submitted.png': dict(TempoHub._lease('Alice'), status='submitted'),
+            'approved.png': {'status': 'approved'},
+            'released.png': {'status': 'available'},
+        }
+        for name in self.view.universal_annotations:
+            (self.root / name).write_bytes((self.root / 'a.png').read_bytes())
+
+        def catalog():
+            listing = self.browser_catalog()
+            listing['records'].setdefault('a.png', selected)
+            return listing
+
+        def checkout(names, owner):
+            self.manifest['images']['a.png'] = TempoHub._lease(owner)
+            records = {**self.view.universal_annotations, 'a.png': selected}
+            Path(self.view.universal_json_path).write_text(json.dumps(records))
+            return names, []
+
+        with patch.object(tempo_gui.tempo_hub, 'fetch_image_catalog', side_effect=catalog):
+            self.view.mode_toggle.setCurrentIndex(1)
+            browser = self.view.shared_browser
+            self.assertTrue(self.view.counts_group.isHidden())
+            browser.images.setCurrentItem(browser.items['a.png'])
+            self.assertEqual(self.view.counts_group.title(), 'Annotations in This Image')
+            self.assertEqual(tuple(label.text() for label in self.view.count_labels.values()),
+                             ('healthy: 33', 'dead: 53', 'nuclei: 0'))
+            self.assertEqual(tuple(label.text() for label in self.view.total_count_labels.values()),
+                             ('Healthy: 132', 'Dead: 215', 'Nuclei: 0', 'Unclassified: 6'))
+            self.assertIn('86 annotations', browser.items['a.png'].text())
+            browser.filters['available'].setChecked(True)
+            self.assertEqual(self.view.total_count_labels['Dead'].text(), 'Dead: 215')
+            browser.filters['available'].setChecked(False)
+            self.view.loading_shared_preview('approved.png')
+            self.assertTrue(self.view.counts_group.isHidden())
+            self.assertEqual(self.view.total_count_labels['Dead'].text(), 'Dead: 215')
+            browser.images.setCurrentItem(browser.items['approved.png'])
+            self.assertEqual(self.view.count_labels['dead'].text(), 'dead: 90')
+            with patch.object(tempo_gui.tempo_hub, 'checkout_batch', side_effect=checkout):
+                self.view.reserve_shared_images(['a.png'])
+            self.assertFalse(self.view._current_file_readonly)
+            self.assertEqual(tuple(label.text() for label in self.view.count_labels.values()),
+                             ('healthy: 33', 'dead: 53', 'nuclei: 0'))
+            self.assertEqual(tuple(label.text() for label in self.view.total_count_labels.values()),
+                             ('Healthy: 165', 'Dead: 268', 'Nuclei: 0', 'Unclassified: 6'))
+            self.assertTrue(self.view.unclassified_count.isHidden())
+
+            self.view.add_polygon([[30, 30], [40, 30], [35, 40]])
+            self.assertEqual(self.view.count_labels['healthy'].text(), 'healthy: 34')
+            self.assertEqual(self.view.total_count_labels['Healthy'].text(), 'Healthy: 166')
+            self.view.list_boxes.item(86).setSelected(True)
+            self.view.classify_selected_shapes(1)
+            self.assertEqual(self.view.count_labels['dead'].text(), 'dead: 54')
+            self.assertEqual(self.view.total_count_labels['Dead'].text(), 'Dead: 269')
+            self.view.list_boxes.item(86).setSelected(True)
+            self.view.delete_box()
+            self.assertEqual(self.view.count_labels['dead'].text(), 'dead: 53')
+            self.assertEqual(self.view.total_count_labels['Dead'].text(), 'Dead: 268')
+            self.view._sync_timer.stop()
+
+    def test_local_counts_follow_folder_selection_and_recovery(self):
+        self.view.mode_toggle.setCurrentIndex(1)
+        self.view.mode_toggle.setCurrentIndex(0)
+        self.assertTrue(self.view.counts_group.isHidden())
+        self.assertEqual(self.view.total_count_labels['Healthy'].text(), 'Healthy: 0')
+        local = self.root / 'local'
+        local.mkdir()
+        for name in ('empty.png', 'labeled.png'):
+            (local / name).write_bytes((self.root / 'a.png').read_bytes())
+        annotations = local / 'annotations.json'
+        annotations.write_text('{broken')
+        with patch.object(tempo_gui.QFileDialog, 'getExistingDirectory', return_value=str(local)):
+            self.view.load_directory()
+            self.assertEqual(self.view.total_count_labels['Healthy'].text(), 'Healthy: —')
+            self.assertFalse(self.view.file_error.isHidden())
+            annotations.write_text(json.dumps({'labeled.png': [[1, 2, 3, 4]]}))
+            self.view.load_directory()
+            self.assertEqual(self.view.total_count_labels['Healthy'].text(), 'Healthy: 1')
+            self.view.list_files.setCurrentRow(0)
+            self.assertFalse(self.view.counts_group.isHidden())
+            self.assertEqual(self.view.count_labels['healthy'].text(), 'healthy: 0')
+            self.view.list_files.setCurrentRow(1)
+            self.assertEqual(self.view.count_labels['healthy'].text(), 'healthy: 1')
+            self.assertEqual(self.view.total_count_labels['Healthy'].text(), 'Healthy: 1')
+            annotations.write_text('{broken')
+            self.view.load_directory()
+            self.assertEqual(self.view.total_count_labels['Healthy'].text(), 'Healthy: 1')
+        self.assertEqual(self.view.annotation_totals_heading.toolTip(),
+                         'Counts annotations loaded from the current image folder.')
+
     def test_submit_does_not_silently_drop_an_ineligible_selected_image(self):
         image=QImage(100,100,QImage.Format.Format_RGB32); image.fill(0)
         image.save(str(self.root/'approved.png'))
@@ -607,6 +714,7 @@ class DesktopTests(unittest.TestCase):
         self.assertTrue(self.view.btn_publish.isEnabled())
 
     def test_release_syncs_draft_before_unlocking_and_preserves_annotations(self):
+        self.view.mode_toggle.setCurrentIndex(1)
         self.view.refresh_universal_file_list()
         self.view.on_file_selected(self.view.list_files.item(0))
         previous = copy.deepcopy(self.view.get_current_boxes())
@@ -624,6 +732,7 @@ class DesktopTests(unittest.TestCase):
             self.view.btn_release.click()
         self.assertEqual(calls, ['sync', 'release'])
         self.assertEqual(self.view.get_current_boxes(), previous)
+        self.assertEqual(self.view.total_count_labels['Dead'].text(), 'Dead: 1')
         self.assertTrue(self.view._current_file_readonly)
         self.assertTrue(self.view.btn_release.isHidden())
         self.assertEqual(self.view.submission_status.text(), '')

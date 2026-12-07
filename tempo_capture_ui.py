@@ -168,9 +168,14 @@ class FirmwareWorker(QThread):
 
     def run(self):
         try:
-            from tempo_firmware import verify_firmware
+            from tempo_firmware import FirmwareSetupError, pacing_sketch_path, verify_firmware
             if self.service:
-                self.service.close().result(timeout=3)
+                try:
+                    self.service.release_for_firmware()
+                except Exception as error:
+                    raise FirmwareSetupError(
+                        'Could not release the stimulator for upload. Disconnect it before retrying setup.', error
+                    ) from error
             verify = lambda port: verify_firmware(port, serial_number=self.installer.serial_number,
                                                   investigation=self.investigation)
             if self.investigation:
@@ -178,8 +183,7 @@ class FirmwareWorker(QThread):
                 with load(INVESTIGATION, 'firmware').development_sketch() as sketch:
                     self.verified_port = self.installer.install(self.port, sketch, verify)
             else:
-                sketch = Path(__file__).resolve().parent/'firmware'/'tempo_pacer'
-                self.verified_port = self.installer.install(self.port, sketch, verify)
+                self.verified_port = self.installer.install(self.port, pacing_sketch_path().parent, verify)
             self.outcome.emit(None)
         except Exception as exc:
             self.outcome.emit(exc)
@@ -232,6 +236,7 @@ class FirmwareDialog(QDialog):
         self.install_button.setEnabled(False); self.close_button.setText('Cancel Setup'); self.port.setEnabled(False)
         self.close_button.show()
         self.error.clear()
+        self.tools.error.clear()
         self.worker.start()
         self.tools.refresh_controls()
 
@@ -239,7 +244,11 @@ class FirmwareDialog(QDialog):
         self.close_button.setEnabled(True); self.close_button.setText('Close'); self.port.setEnabled(True); self.install_button.setEnabled(True)
         if self.investigation:
             self.close_button.hide()
-        if error: self.error.set_error(str(error),error)
+        if isinstance(error, InterruptedError):
+            self.status.setText('Setup cancelled before upload.')
+        elif error:
+            self.status.clear()
+            self.error.set_error(getattr(error, 'summary', 'Firmware setup stopped. See Show Details.'), error)
         else:
             port = self.worker.verified_port
             if port:

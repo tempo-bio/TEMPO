@@ -81,7 +81,8 @@ import time
 import re
 import tempfile
 import threading
-from PyQt6.QtWidgets import (QApplication, QMainWindow, QPushButton, QVBoxLayout,
+from collections import Counter
+from PyQt6.QtWidgets import (QApplication, QMainWindow, QPushButton, QToolButton, QVBoxLayout,
                              QWidget, QTextEdit, QFileDialog, QLabel, QDialog, QMenu,
                              QHBoxLayout, QRubberBand, QTabWidget, QTabBar, QSplitter,
                              QGridLayout, QComboBox, QScrollArea, QGroupBox, QFormLayout,
@@ -126,7 +127,7 @@ from tempo_tasks import run_read_task, run_task, run_background, TaskThread, pen
 from tempo_usb_camera import (DIRECTSHOW_CAMERA_LIMIT, directshow_devices,
                               open_directshow_camera, reported_camera_fps)
 from tempo_ui import confirm_action, FilenameLabel, ErrorDetails, InformationButton, InformationSlot, FilePickerRow, set_button_color, FlowLayout, FlowRow, SettingRow, MetricForm, StatisticsTabs, statistic_description, InlineNotice, ContentTabs, CompactWorkspace, SelectorRow, install_help, ContainedToolsMenu, ACTION_GREEN, DESCRIPTION_BLUE, GUIDANCE_MINT, ThemeSegmentedChoice, description_color, guidance_color, apply_theme, get_current_theme
-from tempo_ui import PreviewStatusLabel
+from tempo_ui import PreviewStatusLabel, help_controller
 from tempo_plot import LifecycleAxisItem, PlotWidget, ColorBarItem, add_plot, add_item
 
 try:
@@ -3169,6 +3170,10 @@ class GuidelinesDialog(QDialog):
 
 class AnnotatorTab(QWidget):
     submission_completed = pyqtSignal()
+    LOCAL_TOTALS_HELP = 'Counts annotations loaded from the current image folder.'
+    SHARED_TOTALS_HELP = ('Counts annotations loaded for this shared pool, including copies kept after '
+                          'submission, approval, or release.')
+
     def __init__(self):
         super().__init__()
         self.annotations = {} # dict of { filepath: [{'class_id': int, 'box': [x,y,w,h]}, ...] }
@@ -3177,6 +3182,7 @@ class AnnotatorTab(QWidget):
         self.current_dir = None
         self.current_rect_items = []
         self.is_universal_mode = False
+        self._local_annotation_load_failed = False
         self.universal_json_path = os.path.join(tempo_backend.UNIVERSAL_DATASET_DIR, "universal_annotations.json")
         self.session_file = os.path.join(tempo_backend.UNIVERSAL_DATASET_DIR, "local_session.json")
         self.lock_manifest = {}
@@ -3202,13 +3208,13 @@ class AnnotatorTab(QWidget):
         self.lock_manifest = tempo_hub.cached_lock_manifest()
         
     def setup_ui(self):
-        layout = QHBoxLayout(self)
+        layout = QVBoxLayout(self)
         # Let resizeEvent stack the panels before their horizontal minimum
         # can force the window wider than the requested width.
         layout.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
         splitter = self.annotation_splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setChildrenCollapsible(False)
-        layout.addWidget(splitter)
+        layout.addWidget(splitter, 1)
         
         # Left: File Navigator & Batch Checkout
         left_panel = self.annotation_navigator = QWidget()
@@ -3369,8 +3375,7 @@ class AnnotatorTab(QWidget):
         class_layout.addWidget(self.list_classes)
         right_layout.addWidget(class_group)
         
-        # Running Category Counts
-        counts_group = self.counts_group = QGroupBox('Annotations in Loaded Images')
+        counts_group = self.counts_group = QGroupBox('Annotations in This Image')
         counts_layout = QVBoxLayout(counts_group)
         self.count_labels = {}
         for c in self.class_config:
@@ -3565,7 +3570,35 @@ class AnnotatorTab(QWidget):
         sidebar_layout.addWidget(self.submission_scroll)
         splitter.addWidget(sidebar)
 
+        footer = QWidget()
+        footer_layout = QVBoxLayout(footer)
+        footer_layout.setContentsMargins(0, 0, 0, 0)
+        footer_layout.setSpacing(4)
+        divider = QWidget()
+        divider.setObjectName('annotationTotalsDivider')
+        divider.setFixedHeight(1)
+        footer_layout.addWidget(divider)
+        self.annotation_totals = FlowRow()
+        self.annotation_totals.flow.setSpacing(14)
+        footer_layout.addWidget(self.annotation_totals)
+        self.annotation_totals_heading = QToolButton()
+        self.annotation_totals_heading.setText('Annotations on This Computer')
+        self.annotation_totals_heading.setStyleSheet(
+            'QToolButton { background: transparent; border: 0; padding: 0; font-weight: bold; }')
+        self.annotation_totals_heading.clicked.connect(
+            lambda: help_controller().show_help(self.annotation_totals_heading))
+        self.annotation_totals.flow.addWidget(self.annotation_totals_heading)
+        install_help(self.annotation_totals_heading, self.LOCAL_TOTALS_HELP)
+        self.total_count_labels = {}
+        categories = [category['name'].capitalize() for category in self.class_config]
+        for category in (*categories, 'Unclassified'):
+            label = QLabel()
+            self.total_count_labels[category] = label
+            self.annotation_totals.flow.addWidget(label)
+        layout.addWidget(footer)
+
         splitter.setSizes([250, 450, 330])
+        self.center_stack.currentChanged.connect(self.update_image_counts)
         self.update_running_counts()
         self.set_auto_buttons_enabled(False)
         self.btn_delete.setEnabled(False)
@@ -3660,10 +3693,10 @@ class AnnotatorTab(QWidget):
         self.images_heading.show()
         self._preview_record = None
         self._preview_name = None
-        self.counts_group.setTitle('Annotations in Loaded Images')
-        self.update_running_counts()
         self.refresh_account_identity()
         self.is_universal_mode = (index == 1)
+        totals_help = self.SHARED_TOTALS_HELP if self.is_universal_mode else self.LOCAL_TOTALS_HELP
+        install_help(self.annotation_totals_heading, totals_help)
         self.update_canvas_hint()
         if self.is_universal_mode:
             self.btn_load.hide()
@@ -3688,6 +3721,7 @@ class AnnotatorTab(QWidget):
             self.current_dir = None
             self.list_files.clear()
             self.annotations = {}
+            self._local_annotation_load_failed = False
             self.lbl_lock_status.setText("")
         
         self.current_file = None
@@ -3840,12 +3874,14 @@ class AnnotatorTab(QWidget):
                 atomic_json(backup, self.universal_annotations)
                 self.universal_annotations = normalized
                 self.save_universal_annotations()
+                self.update_running_counts()
         except (OSError, ValueError) as exc:
             self.universal_annotations = previous
             self.reservation_refresh_error.set_error('Image identities could not be reconciled. '
                 'Your existing annotations were preserved. Resolve the conflict before editing shared images.', exc)
             self._annotation_load_failed = True
             self._apply_current_lease()
+            self.update_running_counts()
             return
         self.refresh_account_identity()
         if self.is_universal_mode:
@@ -3969,6 +4005,7 @@ class AnnotatorTab(QWidget):
             self.btn_import.setEnabled(False)
             self._apply_current_lease()
             self.update_submission_readiness()
+            self.update_running_counts()
             return False
         self.universal_annotations = converted
         self._session_revision = session.get('session_revision', 0)
@@ -3978,6 +4015,7 @@ class AnnotatorTab(QWidget):
         self.annotation_load_error.clear()
         self.btn_retry_annotation_load.hide()
         self.btn_import.setEnabled(True)
+        self.update_running_counts()
         return True
 
     def retry_annotation_load(self):
@@ -4002,6 +4040,8 @@ class AnnotatorTab(QWidget):
                 self.reservation_error.clear()
             self.refresh_universal_file_list()
             self._apply_current_lease()
+            if self.is_universal_mode and self.current_file and self.center_stack.currentWidget() is self.view:
+                self.refresh_boxes()
             if recovery is not None:
                 self.restore_feedback.show()
                 self.restore_error.clear()
@@ -4050,6 +4090,7 @@ class AnnotatorTab(QWidget):
                 'Saved annotations changed in another operation. Close other TEMPO windows, then choose Reload Saved Annotations. TEMPO will first keep a backup of your current edits.', error)
             self.btn_import.setEnabled(False)
             self._apply_current_lease()
+            self.update_running_counts()
             self.annotation_navigator.layout().activate()
             self.navigator_scroll.ensureWidgetVisible(self.btn_retry_annotation_load)
             raise
@@ -4057,17 +4098,20 @@ class AnnotatorTab(QWidget):
         self._session_base = copy.deepcopy(updated)
         merged = {name:self._session_annotation_record(name, record)
                   for name,record in updated['annotations'].items()}
+        records_changed = self.universal_annotations.keys() != merged.keys()
         for name in list(self.universal_annotations):
             if name not in merged:
                 del self.universal_annotations[name]
         for name, record in merged.items():
             if self.universal_annotations.get(name) != record:
                 self.universal_annotations[name] = record
+                records_changed = True
         if visible_name and previous_boxes != self.universal_annotations.get(visible_name, {}).get('boxes', []):
             self.refresh_boxes()
-            self.update_running_counts()
             self.update_file_status()
             self.update_submission_readiness()
+        if records_changed:
+            self.update_running_counts()
         if hasattr(self, 'identity_error'):
             self.identity_error.clear()
 
@@ -4149,12 +4193,17 @@ class AnnotatorTab(QWidget):
             filenames = sorted(os.listdir(dir_path), key=lambda name: [int(part) if part.isdigit() else part.lower() for part in re.split(r'(\d+)', name)])
         except OSError as exc:
             self.file_error.set_error('Could not open this image folder. Check its permissions or choose another folder. The current images remain loaded.', exc)
+            self._local_annotation_load_failed = True
+            self.update_running_counts()
             return
         try:
             annotations = self.read_local_annotations(dir_path)
         except (OSError, ValueError, TypeError) as exc:
             self.file_error.set_error('Could not load annotations.json from this folder. The current images remain loaded. Check the file or restore a valid backup before opening this folder.', exc)
+            self._local_annotation_load_failed = True
+            self.update_running_counts()
             return
+        self._local_annotation_load_failed = False
         self.current_dir = dir_path
         self.annotations = annotations
         self.list_files.clear()
@@ -4268,8 +4317,6 @@ class AnnotatorTab(QWidget):
             self.submission_status.clear()
         self._preview_record = None
         self._preview_name = None
-        self.counts_group.setTitle('Annotations in Loaded Images')
-        self.update_running_counts()
         if not item:
             self.current_file = None
             self.lbl_image_name.clear()
@@ -4316,6 +4363,7 @@ class AnnotatorTab(QWidget):
         else:
             self.on_class_changed(self.list_classes.currentRow())
         self.refresh_boxes()
+        self.update_image_counts()
 
     def has_foreign_pending_draft(self, name):
         draft = self.universal_annotations.get(name, {})
@@ -4771,7 +4819,7 @@ class AnnotatorTab(QWidget):
         self.set_auto_buttons_enabled(False)
         self.update_reservation_status(record)
         self.refresh_boxes()
-        self.update_running_counts()
+        self.update_image_counts()
 
     def reserve_shared_images(self, names):
         if not names or not self.can_change_annotation_image():
@@ -5016,6 +5064,7 @@ class AnnotatorTab(QWidget):
             self.on_class_changed(2)
             self.btn_nuclear_submit.show()
             self.refresh_boxes()
+            self.update_running_counts()
             self._apply_current_lease()
         except Exception as error:
             self.auto_error.set_error('Could not reserve nuclear annotations.',error)
@@ -5424,42 +5473,40 @@ class AnnotatorTab(QWidget):
         selected = [item.data(Qt.ItemDataRole.UserRole) for item in self.list_files.selectedItems()]
         self.btn_export.setEnabled(not self.is_universal_mode and any(self.annotations.get(path) for path in selected))
         
-    def update_running_counts(self):
-        records = ([self.get_current_boxes()] if self._preview_record is not None else
-                   [r.get('boxes', []) for r in self.universal_annotations.values()] if self.is_universal_mode else
-                   self.annotations.values())
-        pending = sum(bool(box.get('requires_viability_review')) for boxes in records for box in boxes)
-        self.unclassified_count.setText(f'unclassified: {pending}')
-        self.unclassified_count.setVisible(bool(pending))
-        if self._preview_record is not None:
-            self.counts_group.setTitle('Annotations in This Preview')
-            for index, config in enumerate(self.class_config):
-                count = sum(box['class_id'] == index and not box.get('requires_viability_review') for box in self.get_current_boxes())
-                self.count_labels[config['name']].setText(f"{config['name']}: {count}")
+    @staticmethod
+    def _count_annotation_classes(records):
+        return Counter(None if box.get('requires_viability_review') else box['class_id']
+                       for boxes in records for box in boxes)
+
+    def update_image_counts(self):
+        has_image = self.center_stack.currentWidget() is self.view
+        self.counts_group.setVisible(has_image)
+        if not has_image:
             return
-        self.counts_group.setTitle('Annotations in Loaded Images')
-        counts = {c['name']: 0 for c in self.class_config}
-        
+
+        counts = self._count_annotation_classes((self.get_current_boxes(),))
+        for class_id, (name, label) in enumerate(self.count_labels.items()):
+            label.setText(f'{name}: {counts[class_id]}')
+        self.unclassified_count.setText(f'unclassified: {counts[None]}')
+        self.unclassified_count.setVisible(bool(counts[None]))
+
+    def update_running_counts(self):
+        self.update_image_counts()
         if self.is_universal_mode:
-            for v in self.universal_annotations.values():
-                for b in v.get("boxes", []):
-                    if b.get('requires_viability_review'):
-                        continue
-                    c_id = b['class_id']
-                    if c_id < len(self.class_config):
-                        counts[self.class_config[c_id]['name']] += 1
+            records = (record.get('boxes', []) for record in self.universal_annotations.values())
+            available = not getattr(self, '_annotation_load_failed', False)
         else:
-            for boxes in self.annotations.values():
-                for b in boxes:
-                    if b.get('requires_viability_review'):
-                        continue
-                    c_id = b['class_id']
-                    if c_id < len(self.class_config):
-                        counts[self.class_config[c_id]['name']] += 1
-                        
-        for name, count in counts.items():
-            if name in self.count_labels:
-                self.count_labels[name].setText(f"{name}: {count}")
+            records = self.annotations.values()
+            available = self.current_dir is not None or not self._local_annotation_load_failed
+
+        counts = self._count_annotation_classes(records) if available else Counter()
+        for class_id, category in enumerate(self.class_config):
+            name = category['name'].capitalize()
+            value = counts[class_id] if available else '—'
+            self.total_count_labels[name].setText(f'{name}: {value}')
+        pending = self.total_count_labels['Unclassified']
+        pending.setText(f'Unclassified: {counts[None]}')
+        pending.setVisible(bool(counts[None]))
                 
     def export_annotations(self):
         self.export_error.clear()

@@ -105,6 +105,84 @@ class ResponsiveLayoutTests(unittest.TestCase):
                 view.close()
         finally: APP.setFont(old_font)
 
+    def test_annotation_totals_footer_wraps_and_heading_opens_shared_help(self):
+        from tempo_ui import help_controller
+        controller = help_controller()
+        self.addCleanup(controller.dismiss)
+        self.addCleanup(APP.setFont, APP.font())
+
+        def annotation_view(font_size):
+            APP.setFont(QFont('Arial', font_size))
+            with patch.object(gui, 'run_background', return_value=None), \
+                 patch.object(gui.tempo_backend, 'UNIVERSAL_DATASET_DIR', str(self.root)), \
+                 patch.object(gui.tempo_hub, 'cached_lock_manifest', return_value={'images': {}}), \
+                 patch.object(gui.tempo_hub, 'get_collaborator_id', return_value='Fixture'):
+                view = gui.AnnotatorTab()
+                view.mode_toggle.setCurrentIndex(1)
+            self.addCleanup(close_and_dispose, view)
+            view.lease_timer.stop()
+            view._sync_timer.stop()
+            view.universal_annotations = {
+                'draft.png': {'boxes': [{'class_id': 0, 'requires_viability_review': True}]}}
+            view.update_running_counts()
+            return view
+
+        for width, height, font_size in ((1280, 761, 12), (1510, 820, 12), (960, 620, 18), (660, 620, 24)):
+            view = annotation_view(font_size)
+            settle(view, width, height)
+            footer = view.annotation_totals
+            heading = view.annotation_totals_heading
+            self.assertGreater(footer.mapTo(view, QPoint()).y(), view.annotation_splitter.geometry().bottom())
+            self.assertTrue(view.rect().contains(QRect(footer.mapTo(view, QPoint()), footer.size())))
+            widgets = (heading, *view.total_count_labels.values())
+            for widget in widgets:
+                self.assertEqual(widget.font().pointSize(), font_size, widget.text())
+                self.assertTrue(footer.rect().contains(widget.geometry()), widget.text())
+                self.assertGreaterEqual(widget.width(), widget.fontMetrics().horizontalAdvance(widget.text()))
+            if width >= 1280:
+                row_centers = [widget.geometry().center().y() for widget in widgets]
+                self.assertLessEqual(max(row_centers) - min(row_centers), 1)
+            if width == 660:
+                self.assertGreater(view.total_count_labels['Unclassified'].y(), heading.y())
+            view.close()
+
+        view = annotation_view(12)
+        heading = view.annotation_totals_heading
+        self.assertEqual(heading.text(), 'Annotations on This Computer')
+        self.assertEqual(heading.toolTip(), 'Counts annotations loaded for this shared pool, '
+                                           'including copies kept after submission, approval, or release.')
+        settle(view, 1280, 761)
+        away = QPoint(20, 20)
+        QTest.mouseMove(view, away)
+        QTest.mouseMove(heading, heading.rect().center())
+        self.assertTrue(wait_for_qt(lambda: controller.bubble is not None))
+        popup = controller.bubble
+        self.assertLess(popup.geometry().bottom(), heading.mapTo(view, QPoint()).y())
+        self.assertTrue(view.rect().contains(popup.geometry()))
+        QTest.mouseMove(popup, QPoint(3, 3))
+        QTest.qWait(190)
+        self.assertIs(controller.bubble, popup)
+        QTest.mouseMove(view, away)
+        self.assertTrue(wait_for_qt(lambda: controller.bubble is None))
+
+        QTest.mouseClick(heading, Qt.MouseButton.LeftButton)
+        self.assertIsNotNone(controller.bubble)
+        self.assertTrue(heading.hasFocus())
+        QTest.keyClick(heading, Qt.Key.Key_Escape)
+        self.assertIsNone(controller.bubble)
+        QTest.mouseMove(view, away)
+        APP.processEvents()
+        focused = heading.grab().toImage()
+        view.focusNextChild()
+        APP.processEvents()
+        self.assertFalse(heading.hasFocus())
+        self.assertEqual(heading.grab().toImage(), focused)
+        heading.setFocus()
+        QTest.keyClick(heading, Qt.Key.Key_Space)
+        self.assertIsNotNone(controller.bubble)
+        QTest.keyClick(heading, Qt.Key.Key_Escape)
+        self.assertIsNone(controller.bubble)
+
     def test_full_well_default_keeps_all_cells_without_inventing_positions(self):
         view = self.analyzer()
         self.assertIsNone(view.field_selector.currentData())
